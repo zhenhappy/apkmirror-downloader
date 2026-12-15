@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时产物 (浏览器 profile / 下载文件 / 临时数据)
+.pw-profile/
+.pw-profile.*
+downloads/
+*.apkm
+*.apk
+*.xapk
+debug.log
+debug_fail.png
+
+# Docker / Docker Desktop 临时
+.docker/
+
+# macOS
+.DS_Store
+
+# WorkBuddy 工作区
+.workbuddy/
+
+# IDE
+.idea/
+.vscode/
+t.txt
+
+
+# 隐私文件 (含内网 IP/代理配置)
+download-whatsapp.sh

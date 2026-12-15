@@ -1,0 +1,9 @@
+.pw-profile
+.pw-profile.*
+.venv
+.venv/**
+.workbuddy
+downloads
+*.apkm
+*.md
+.git
