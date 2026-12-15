@@ -5,13 +5,10 @@ FROM python:3.13-slim
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
-# Chrome 依赖 + Xvfb + 字体(中文字体防止页面乱码影响解析)
+# Xvfb 虚拟屏幕 + 字体(中文字体防止页面乱码影响解析)
+# Chrome 运行库无需手动列: google-chrome-stable 的 deb Depends 会自动拉齐
 RUN apt-get update && apt-get install -y --no-install-recommends \
         wget gnupg xvfb xauth ca-certificates fonts-liberation fonts-noto-color-emoji \
-        libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-        libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
-        libgbm1 libasound2 libpango-1.0-0 libcairo2 libatspi2.0-0 \
-        libx11-6 libxcb1 libxext6 libxi6 libxtst6 libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Google Chrome 稳定版 (channel=chrome 需要)
