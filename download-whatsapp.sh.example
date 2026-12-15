@@ -1,0 +1,57 @@
+#!/bin/bash
+# ============================================
+# WhatsApp 下载 + 搬运脚本 (群晖用, POSIX sh 兼容)
+# 用法: 放到 /volume1/docker/apkmirror-downloader/ 下执行
+#   sh download-whatsapp.sh   (sh/bash 都可以)
+# ============================================
+# 不用 set -e: 第一个应用下载失败不应阻断第二个应用和搬运步骤
+
+BASE_DIR="/volume1/docker/apkmirror-downloader"
+DOWNLOADS="$BASE_DIR/downloads"
+DEST="/volume1/<你的目标目录>"
+IMAGE="apkmirror-downloader:synology"
+PROXY="http://<代理机局域网IP>:<代理端口>"
+
+mkdir -p "$DOWNLOADS"
+
+run_dl() {
+    app_slug="$1"
+    echo "===== 下载 $app_slug ====="
+    docker run --rm \
+        -v "$DOWNLOADS:/home/downloader/downloads" \
+        -v "$BASE_DIR/pw-profile:/home/downloader/.pw-profile" \
+        -e CLASH_API=http://<clash机局域网IP>:9097 \
+        -e CLASH_SECRET=<你的控制器密钥> \
+        "$IMAGE" \
+        "$app_slug" \
+        --proxy "$PROXY" \
+        -o /home/downloader/downloads
+}
+
+# ---- 1. 下载两个应用 (文件落到已验证可写的 downloads 目录) ----
+echo "===== [1/3] WhatsApp Business ====="
+run_dl whatsapp-inc/whatsapp-messenger-business
+echo ""
+
+echo "===== [2/3] WhatsApp ====="
+run_dl whatsapp-inc/whatsapp-messenger
+echo ""
+
+# ---- 2. 搬运到目标目录 (root 身份, 不受 web 目录 ACL 限制) ----
+echo "===== [3/3] 搬运到目标目录 ====="
+moved=0
+for f in "$DOWNLOADS"/*.apkm "$DOWNLOADS"/*.apk; do
+    [ -f "$f" ] || continue
+    mv -f "$f" "$DEST/"
+    echo "[move] $(basename "$f") -> $DEST/"
+    moved=$((moved + 1))
+done
+
+if [ "$moved" -eq 0 ]; then
+    echo "[FAIL] downloads 目录没有新文件, 请检查上方下载日志"
+    exit 1
+fi
+
+echo ""
+echo "===== 完成, 搬运 $moved 个文件, 目标目录内容: ====="
+ls -lh "$DEST" | grep -iE "whatsapp|apkm|apk"
