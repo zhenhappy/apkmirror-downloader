@@ -87,7 +87,7 @@ docker run --rm \
    - docker run 加两个环境变量：
      ```bash
      -e CLASH_API=http://192.168.31.50:9097 \
-     -e CLASH_SECRET=set-your-secret \
+     -e CLASH_SECRET=你的控制器密钥 \
      ```
    - 未配置这两个变量时自愈逻辑不启用，行为与之前一致
 

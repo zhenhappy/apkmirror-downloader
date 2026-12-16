@@ -33,7 +33,7 @@ APKMirror 的防护组合拳（也是本项目的踩坑史）：
 docker pull zhenhappy/apkmirror-downloader:latest
 ```
 
-架构 linux/amd64（群晖 plus 系列、x86 NAS、普通 Linux 服务器均可）。
+架构 linux/amd64（群晖 plus 系列、x86 NAS、普通 Linux 服务器均可）。版本 tag 采用语义化（`1.0`/`1.1`/`1.2`...），由仓库根目录 `VERSION` 文件驱动，`latest` 始终跟随最新发布；push 到 main 会自动构建发布（GitHub Actions）。
 
 ### 群晖快速开始
 
@@ -118,11 +118,21 @@ docker run ... \
 ## 文件说明
 
 ```
-apkmirror-downloader.py   # 主体脚本 (本机直跑, 自引导 venv)
-Dockerfile / entrypoint.sh # Docker 镜像 (Xvfb + Chrome + 自动清 Singleton 锁)
-deploy-synology.md        # 群晖部署细节
+apkmirror-downloader.py      # 主体脚本 (本机直跑, 自引导 venv)
+Dockerfile / entrypoint.sh   # Docker 镜像 (Xvfb + Chrome + 自动清 Singleton 锁)
+deploy-synology.md           # 群晖部署细节
 download-whatsapp.sh.example # 一键下载+搬运脚本模板
+VERSION                      # 当前版本号, CI 以此打镜像 tag
+.github/workflows/           # CI: push 自动构建镜像 + 同步 README 到 Docker Hub
 ```
+
+## 版本历史
+
+| 版本 | 主要变化 |
+|---|---|
+| 1.2 | `CLASH_GROUP` 环境变量：指定测速/切换的分组名（支持子串匹配），不误伤日常使用的代理组 |
+| 1.1 | 移除冗余的 Chrome 手动依赖清单（-160MB），改由 chrome deb 的 Depends 自动拉齐 |
+| 1.0 | 首个发布：CF 过防、广告拦截、Clash 自愈、3 轮重试、debug.log |
 
 ## License
 
