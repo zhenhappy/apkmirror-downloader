@@ -90,5 +90,10 @@ docker run --rm \
      -e CLASH_SECRET=set-your-secret \
      ```
    - 未配置这两个变量时自愈逻辑不启用，行为与之前一致
-   - 测速默认用 `https://www.apkmirror.com` 作目标 URL（测的就是"这个节点能不能访问 APKMirror"），超时 5 秒/节点
+
+   可选环境变量（个性化）：
+   - `CLASH_GROUP`：指定要测速/切换的**分组名**。不指定时自动探测节点最多的组（可能误伤你日常用的分组！）。建议在 Clash 配置里建一个专用分组（如 `apkmirror`），然后 `-e CLASH_GROUP=apkmirror`，这样测速和切换只影响这个组，不碰你的日常代理
+   - 支持子串匹配：`CLASH_GROUP=自动` 能命中 `自动选择`（多个匹配时要求精确指定）
+
+   测速 URL 说明：URLTest 组的测速目标是**下载目标页本身**（APKMirror），这样选出的"最快节点"就是"访问 APKMirror 最快的节点"，无需配置。
 6. **`_XSERVTransmkdir: ERROR` 提示无害**：Xvfb 非 root 运行的正常输出，不影响功能，忽略即可

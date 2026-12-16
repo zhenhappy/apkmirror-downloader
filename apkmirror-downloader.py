@@ -544,8 +544,9 @@ def clash_refresh_providers(base, headers):
         return []
 
 
-def clash_pick_group(base, headers):
-    """找一个可控的 selector/url-test 组 (有 'all' 选项且非 DIRECT 节点组)。"""
+def clash_pick_group(base, headers, want_group=None):
+    """定位要操作的代理组。want_group 指定时精确匹配; 未指定时自动探测
+    (优先节点数最多的 selector/urltest 组, 兼容无 CLASH_GROUP 的老用法)。"""
     try:
         req = urllib.request.Request(f"{base}/proxies", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
@@ -554,7 +555,27 @@ def clash_pick_group(base, headers):
         print(f"[clash] 获取代理组失败: {type(e).__name__}: {e}", flush=True)
         return None, None, {}
 
-    # 优先 GLOBAL 组, 其次任何含 3+ 真实节点的 selector
+    if want_group:
+        info = proxies.get(want_group)
+        if not info:
+            # 宽松匹配: 用户可能写的是子串 (如 CLASH_GROUP=自动 能匹配 "自动选择")
+            hits = [n for n in proxies if want_group in n]
+            if len(hits) == 1:
+                want_group = hits[0]
+                info = proxies[want_group]
+                print(f"[clash] 按子串匹配到分组: {want_group}", flush=True)
+            elif len(hits) > 1:
+                print(f"[clash] CLASH_GROUP={want_group} 匹配到多个分组: {hits}, 请精确指定", flush=True)
+                return None, None, {}
+        if not info or info.get("type") not in ("Selector", "URLTest", "Fallback", "LoadBalance"):
+            print(f"[clash] 分组 {want_group!r} 不存在或不可控 (type 须为 Selector/URLTest/Fallback/LoadBalance)", flush=True)
+            if info:
+                print(f"[clash] 实际 type: {info.get('type')}", flush=True)
+            return None, None, {}
+        real = [o for o in (info.get("all") or []) if o not in ("DIRECT", "REJECT", "PASS", "COMPATIBLE")]
+        return want_group, info, {o: proxies.get(o, {}) for o in real}
+
+    # 自动探测: 节点数最多的可控组 (GLOBAL 优先)
     candidates = []
     for name, info in proxies.items():
         opts = info.get("all") or []
@@ -562,20 +583,22 @@ def clash_pick_group(base, headers):
         if info.get("type") in ("Selector", "URLTest", "Fallback") and len(real) >= 3:
             candidates.append((name, info, real))
     if not candidates:
-        print("[clash] 未找到含真实节点的代理组", flush=True)
+        print("[clash] 未找到含真实节点的代理组 (可用 CLASH_GROUP 指定)", flush=True)
         return None, None, {}
     for want in ("GLOBAL",):
         for name, info, real in candidates:
             if name == want:
+                print(f"[clash] 自动选择分组: {name} (未设置 CLASH_GROUP)", flush=True)
                 return name, info, {o: proxies.get(o, {}) for o in real}
     name, info, real = max(candidates, key=lambda c: len(c[2]))
+    print(f"[clash] 自动选择分组: {name} (未设置 CLASH_GROUP)", flush=True)
     return name, info, {o: proxies.get(o, {}) for o in real}
 
 
-def clash_retest_group(base, headers, group_name, timeout_ms=5000):
+def clash_retest_group(base, headers, group_name, test_url, timeout_ms=5000):
     """URLTest 组专用: 触发整组重新测速, 组会自动切到最快节点 (不手动 PUT, 保持自动选择)。"""
     q = urllib.parse.quote(group_name)
-    url_q = urllib.parse.quote("https://www.apkmirror.com")
+    url_q = urllib.parse.quote(test_url)
     req = urllib.request.Request(
         f"{base}/group/{q}/delay?timeout={timeout_ms}&url={url_q}", headers=headers
     )
@@ -642,6 +665,15 @@ def clash_switch_best(base, headers, group_name, candidates, current, test_url, 
 def try_clash_recover(test_url):
     """失败后的 Clash 自愈: 刷新订阅 -> 重新测速 -> 让分组指向最快节点。由 CLASH_API 环境变量启用。
 
+    环境变量:
+      CLASH_API      控制器地址 (必填, 如 http://192.168.31.50:9097)
+      CLASH_SECRET   控制器密钥
+      CLASH_GROUP    要测速/切换的分组名 (可选, 默认自动探测节点最多的组;
+                     支持子串匹配, 如 CLASH_GROUP=自动 可命中 "自动选择")
+    测速 URL:
+      URLTest 组测速目标由调用方传入 (下载器场景传 APKMirror 页面, 保证
+      选出的节点就是访问 APKMirror 最快的); Selector 组同理。
+
     URLTest 组: 调组级测速接口, 组自动切到最快 (不手动 PUT, 保持自动选择)
     Selector 组: 逐节点测延迟后手动 PUT 切到最快
     """
@@ -651,14 +683,14 @@ def try_clash_recover(test_url):
     print("[clash] 触发 Clash 自愈: 刷新订阅 + 重新测速 + 指向最快节点 ...", flush=True)
     headers = clash_headers()
     clash_refresh_providers(base, headers)
-    group, info, candidates = clash_pick_group(base, headers)
+    group, info, candidates = clash_pick_group(base, headers, os.environ.get("CLASH_GROUP"))
     if not group:
         return False
     current = info.get("now") or ""
     gtype = (info.get("type") or "").lower()
 
     if gtype in ("urltest", "url-test") or "urltest" in gtype:
-        switched, new_node = clash_retest_group(base, headers, group)
+        switched, new_node = clash_retest_group(base, headers, group, test_url)
     else:
         switched, new_node = clash_switch_best(base, headers, group, list(candidates.keys()), current, test_url)
     return switched or new_node != current
