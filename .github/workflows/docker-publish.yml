@@ -55,7 +55,7 @@ jobs:
           if [ -f VERSION ]; then
             VER=$(cat VERSION | tr -d '[:space:]')
           else
-            VER=$(date +%Y.%m.%d)
+            echo "VERSION 文件缺失, 退出"; exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "版本: $VER"
