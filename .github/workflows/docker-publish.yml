@@ -80,4 +80,4 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.IMAGE }}
           short-description: "Bypass Cloudflare, auto Clash failover, anti-rate-limit retries. NAS-ready."
-          readme-filepath: ./README.md
+          readme-filepath: ./work/README.md
