@@ -51,7 +51,7 @@ jobs:
       - name: Determine version tag
         id: ver
         run: |
-          # 版本号取自 VERSION 文件 (没有则用日期), latest 始终跟随
+          # 版本号取自 VERSION 文件 (语义化, 如 1.1), latest 始终跟随
           if [ -f VERSION ]; then
             VER=$(cat VERSION | tr -d '[:space:]')
           else
