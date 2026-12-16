@@ -1,0 +1,71 @@
+name: Build & Push to Docker Hub
+
+# 推送到 main 时触发; 也可在 Actions 页面手动触发
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "entrypoint.sh"
+      - "apkmirror-downloader.py"
+      - ".github/workflows/docker-publish.yml"
+  workflow_dispatch:
+
+env:
+  IMAGE: zhenhappy/apkmirror-downloader
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (amd64 交叉构建不需要, 但保留多架构扩展能力)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Determine version tag
+        id: ver
+        run: |
+          # 版本号取自 VERSION 文件 (没有则用日期), latest 始终跟随
+          if [ -f VERSION ]; then
+            VER=$(cat VERSION | tr -d '[:space:]')
+          else
+            VER=$(date +%Y.%m.%d)
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "版本: $VER"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false   # 关闭 attestation 附加层, 群晖老版本 docker 拉取更稳
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync README to Docker Hub
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.IMAGE }}
+          short-description: "Bypass Cloudflare, auto Clash failover, anti-rate-limit retries. NAS-ready."
+          readme-filepath: ./README.md
