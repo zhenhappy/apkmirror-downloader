@@ -50,6 +50,7 @@ jobs:
 
       - name: Determine version tag
         id: ver
+        working-directory: ./work
         run: |
           # 版本号取自 VERSION 文件 (语义化, 如 1.1), latest 始终跟随
           if [ -f VERSION ]; then
