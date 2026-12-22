@@ -1249,33 +1249,42 @@ target 支持三种写法:
                             pass
                         print(f"[FAIL] {max_download_attempts} 轮尝试均失败", flush=True)
                         dbg(f"ALL {max_download_attempts} rounds failed, giving up")
-            except RuntimeError as e:
-                if "Cloudflare challenge never cleared" in str(e) or "all download rounds" in str(e):
-                    # CF 卡死 / 该出口全败: 标记端口失败, 换端口重试
-                    old_port = int(args.proxy.rsplit(":", 1)[-1]) if pool else None
-                    if pool and old_port:
-                        pool.mark_failed(old_port)
-                        print(f"[mark] CF 持续卡死/全败, 已标记端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
-                    if not pool or pool_attempt >= pool_attempts:
-                        raise
-                    # 换端口重建浏览器 (下一轮 pool_attempt)
-                    await ctx.close()
-                    ctx = await p.chromium.launch_persistent_context(
-                        user_data_dir=PROFILE,
-                        channel="chrome",
-                        headless=args.headless,
-                        no_viewport=True,
-                        accept_downloads=True,
-                        args=launch_args,
-                        proxy={"server": args.proxy} if args.proxy else None,
-                    )
-                    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                    attach_debug_listeners(ctx, page, verbose=bool(args.debug))
-                    # pool 换端口重试: 关闭旧 ctx 的动作已在上面的 await ctx.close() 完成,
-                    # 这里不再走 finally (finally 只在最终退出时执行)
-                    saved = None
-                    continue
-                raise
+            except SystemExit:
+                raise  # 终态错误 (如版本不匹配、代理预检失败): 不轮换, 直接退出
+            except Exception as e:
+                # pool 模式: 任何流程异常 (CF 卡死/连接断开/下载全败/版本列表空) 都视为
+                # 该出口失败 -> 标记端口 -> 换端口重建浏览器重试
+                if not pool:
+                    raise
+                old_port = int(args.proxy.rsplit(":", 1)[-1])
+                pool.mark_failed(old_port)
+                print(f"[mark] 流程失败({type(e).__name__}: {str(e)[:60]}), "
+                      f"已标记端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
+                if pool_attempt >= pool_attempts:
+                    print(f"[FAIL] {pool_attempts} 个端口均失败, 放弃", flush=True)
+                    raise
+                # 换端口重建浏览器 (下一轮 pool_attempt)
+                await ctx.close()
+                nxt = pool.next_port()
+                if nxt is None:
+                    print("[pool] 所有端口都已失败, 放弃", flush=True)
+                    raise
+                pool.last_port = nxt
+                args.proxy = f"{pool.base}:{nxt}"
+                print(f"[pool] 换代理 -> :{nxt} ({pool.node_name(nxt)})", flush=True)
+                ctx = await p.chromium.launch_persistent_context(
+                    user_data_dir=PROFILE,
+                    channel="chrome",
+                    headless=args.headless,
+                    no_viewport=True,
+                    accept_downloads=True,
+                    args=launch_args,
+                    proxy={"server": args.proxy} if args.proxy else None,
+                )
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                attach_debug_listeners(ctx, page, verbose=bool(args.debug))
+                saved = None
+                continue
             # pool 循环结束 (成功 break 或轮次用尽): 统一关闭浏览器
             try:
                 await ctx.close()
