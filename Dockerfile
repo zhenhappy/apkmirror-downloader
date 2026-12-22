@@ -26,6 +26,7 @@ WORKDIR /home/downloader
 
 # patchright 无需额外安装浏览器(用系统 Chrome), 但依赖目录权限
 COPY --chown=downloader:downloader apkmirror-downloader.py /home/downloader/
+COPY --chown=downloader:downloader proxy_pool.py /home/downloader/
 COPY --chown=downloader:downloader entrypoint.sh /home/downloader/
 RUN chmod +x entrypoint.sh
 
