@@ -816,6 +816,16 @@ target 支持三种写法:
         help="代理地址, 支持 http/https/socks5, 如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
     )
     ap.add_argument(
+        "--proxy-pool",
+        help="代理池模式: clash-proxy-pool 的访问地址 (如 http://clash-proxy-pool), "
+        "需与 PORT_MAP 一同使用。设置后每轮下载自动轮换未失败端口; 与 --proxy 二选一",
+    )
+    ap.add_argument(
+        "--port-map",
+        dest="port_map",
+        help="端口映射表路径 (clash-proxy-pool 生成的 port-map.json), --proxy-pool 必需",
+    )
+    ap.add_argument(
         "--no-proxy-check",
         action="store_true",
         help="跳过启动前的代理可达性检测 (默认检测并打印出口 IP)",
@@ -845,6 +855,18 @@ target 支持三种写法:
     setup_logging(args.out, args.debug)
     dbg(f"ARGS: {vars(args)}")
 
+    # ---- proxy-pool 模式初始化 ----
+    pool = None
+    if args.proxy_pool:
+        from proxy_pool import ProxyPool
+        pool = ProxyPool(pool_url=args.proxy_pool.rstrip("/"), port_map_path=args.port_map)
+        pool.load()
+        if not pool.ports:
+            print("[FAIL] 代理池没有任何可用端口 (检查 --port-map 文件)", flush=True)
+            sys.exit(4)
+        print(f"[pool] 已加载 {len(pool.ports)} 个端口, 失败黑名单 {len(pool.failed)} 个", flush=True)
+        args.proxy = None  # pool 模式下不使用单一代理
+
     # 清理上次异常退出残留的 Chrome Singleton 锁 (否则报 "profile in use by another computer")
     # entrypoint.sh (Docker) 也会清, 这里兜底覆盖本地直跑场景
     for f in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
@@ -855,7 +877,7 @@ target 支持三种写法:
 
     # 启动顺序: 先 Clash 组级重测(换到活节点, 并避开历史失败节点) -> 再代理预检
     # 预检失败不立即退出: 可能当前节点失效, 重测换个节点再试一次
-    if args.proxy and os.environ.get("CLASH_API") and not args.no_proxy_check:
+    if args.proxy and os.environ.get("CLASH_API") and not args.no_proxy_check and not pool:
         loop = asyncio.get_event_loop()
         failed = failed_nodes()
         if failed:
@@ -863,7 +885,7 @@ target 支持三种写法:
         print("[pre] 启动前置: Clash 组级重测 ...", flush=True)
         await loop.run_in_executor(None, lambda: try_clash_recover("https://www.apkmirror.com", avoid_nodes=failed))
 
-    if args.proxy and not args.no_proxy_check:
+    if args.proxy and not args.no_proxy_check and not pool:
         loop = asyncio.get_event_loop()
         for try_n in (1, 2):
             ok, exit_ip = await loop.run_in_executor(None, check_proxy, args.proxy)
@@ -886,6 +908,12 @@ target 支持三种写法:
             launch_args += ["--window-position=-32000,-32000"]
         # Docker/NAS 部署时通过环境变量追加参数(如 --no-sandbox)
         launch_args += [a for a in os.environ.get("CHROME_EXTRA_ARGS", "").split() if a]
+        # pool 模式: 浏览器启动时先用轮换到的第一个端口; 每轮重试前再换
+        if pool:
+            port = pool.next_port()
+            pool.last_port = port
+            args.proxy = f"{pool.base}:{port}"
+            print(f"[pool] 本轮代理端口: :{port} -> {pool.node_name(port)}", flush=True)
         ctx = await p.chromium.launch_persistent_context(
             user_data_dir=PROFILE,
             channel="chrome",      # real system Chrome, key for CF bypass
@@ -959,14 +987,41 @@ target 支持三种写法:
                 dbg(f"VARIANT picked: {v['text'][:100]} -> {v['href'][:120]}")
                 url = v["href"]
 
-            # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头避开失败出口 + Clash 重测 + 代理预检)
+            # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头轮换代理端口 / 避开失败出口 + Clash 重测 + 代理预检)
             max_download_attempts = 3
             saved = None
             current_exit_ip = None  # 本进程当前出口 IP (预检时记录)
             for attempt in range(1, max_download_attempts + 1):
                 # 每轮开头: 避开失败出口 -> Clash 组级重测(自动切最快) -> 代理可达性+出口 IP 检查
                 if attempt > 1 or (args.proxy and os.environ.get("CLASH_API")):
-                    if args.proxy:
+                    if pool:
+                        # proxy-pool 模式: 上轮失败的端口进黑名单, 换下一个未失败端口
+                        # (换端口需要重启浏览器才能生效: 跳出本轮, 由外层重建 ctx)
+                        if attempt > 1:
+                            old_port = int(args.proxy.rsplit(":", 1)[-1])
+                            pool.mark_failed(old_port)
+                            nxt = pool.next_port()
+                            if nxt is None:
+                                print("[pool] 所有端口都失败了, 放弃", flush=True)
+                                break
+                            pool.last_port = nxt
+                            args.proxy = f"{pool.base}:{nxt}"
+                            print(f"[pool] 第 {attempt} 轮: 换端口 :{old_port} -> :{nxt} ({pool.node_name(nxt)})", flush=True)
+                            # 端口变化需要重启浏览器, 重建 ctx
+                            await ctx.close()
+                            ctx = await p.chromium.launch_persistent_context(
+                                user_data_dir=PROFILE,
+                                channel="chrome",
+                                headless=args.headless,
+                                no_viewport=True,
+                                accept_downloads=True,
+                                args=launch_args,
+                                proxy={"server": args.proxy},
+                            )
+                            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                            if args.port_map:
+                                pass
+                    elif args.proxy:
                         loop = asyncio.get_event_loop()
                         failed = failed_nodes()
                         if failed:
@@ -1094,9 +1149,13 @@ target 支持三种写法:
                     break
 
                 # 本轮彻底失败: 把当前出口 IP/节点标记为需避开, 下一轮自愈换节点
+                if pool:
+                    old_port = int(args.proxy.rsplit(":", 1)[-1])
+                    pool.mark_failed(old_port)
+                    print(f"[mark] 已标记失败端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
                 failed_group = os.environ.get("CLASH_GROUP") or ""
                 current_node = None
-                if os.environ.get("CLASH_API") and failed_group:
+                if not pool and os.environ.get("CLASH_API") and failed_group:
                     try:
                         _h = clash_headers()
                         _base = clash_api_base()
@@ -1106,10 +1165,10 @@ target 支持三种写法:
                             current_node = json.loads(_r.read().decode()).get("now")
                     except Exception:
                         pass
-                mark_node_failed(current_node or f"unknown-node({current_exit_ip or '?'})",
-                                 ip=current_exit_ip)
-                print(f"[mark] 已标记失败出口: 节点={current_node or '?'} IP={current_exit_ip or '?'} (6 小时后自动解禁)", flush=True)
-                dbg(f"FAILED EXIT marked: node={current_node} ip={current_exit_ip} reason={reason if 'reason' in dir() else 'CF/other'}")
+                    mark_node_failed(current_node or f"unknown-node({current_exit_ip or '?'})",
+                                     ip=current_exit_ip)
+                    print(f"[mark] 已标记失败出口: 节点={current_node or '?'} IP={current_exit_ip or '?'} (6 小时后自动解禁)", flush=True)
+                    dbg(f"FAILED EXIT marked: node={current_node} ip={current_exit_ip} reason={reason if 'reason' in dir() else 'CF/other'}")
 
                 # 未到上限则下一轮开头自动做 Clash 重测 + 代理预检
                 if attempt < max_download_attempts:
