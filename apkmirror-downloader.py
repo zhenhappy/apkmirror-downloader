@@ -283,15 +283,68 @@ def classify_url(url):
     return "app"
 
 
+async def _human_move_to(page, box, steps=25):
+    """模拟真人鼠标轨迹: 从当前鼠标位置缓动到目标 (带过冲回落 + 随机抖动)。
+
+    Turnstile 的行为分析会检查 pointermove 事件序列的节奏/加速度,
+    locator.click() 的'瞬移合成点击'没有移动轨迹, 是被识别的主因之一。
+    box: 该元素的 bounding box dict {x, y, width, height}
+    """
+    # 目标点: 元素中心附近随机偏移 (真人不会每次都正中圆心)
+    tx = box["x"] + box["width"] / 2 + random.uniform(-6, 6)
+    ty = box["y"] + box["height"] / 2 + random.uniform(-6, 6)
+
+    # 起始点: 目标附近随机方向的一个距离 (模拟鼠标从别处移过来)
+    angle = random.uniform(0, 6.28)
+    dist = random.uniform(180, 420)
+    sx = max(2, min(tx + __import__("math").cos(angle) * dist, box["x"] + box["width"] + 500))
+    sy = max(2, min(ty + __import__("math").sin(angle) * dist, box["y"] + box["height"] + 400))
+
+    await page.mouse.move(sx, sy)
+    await page.mouse.move(sx + random.uniform(-4, 4), sy + random.uniform(-4, 4))  # 起手微抖
+    await asyncio.sleep(random.uniform(0.15, 0.45))
+
+    # 缓动: 先快后慢 (easeOutQuad), 中途插入 1~2 次短暂停顿 (人手会犹豫)
+    pause_at = random.randint(int(steps * 0.4), int(steps * 0.75))
+    cx, cy = sx, sy
+    for s in range(1, steps + 1):
+        t = s / steps
+        ease = 1 - (1 - t) ** 2  # easeOutQuad
+        nx = sx + (tx - sx) * ease + random.uniform(-1.5, 1.5)
+        ny = sy + (ty - sy) * ease + random.uniform(-1.5, 1.5)
+        await page.mouse.move(nx, ny)
+        cx, cy = nx, ny
+        if s == pause_at:
+            await asyncio.sleep(random.uniform(0.08, 0.25))  # 犹豫停顿
+        await asyncio.sleep(random.uniform(0.008, 0.03))
+
+    # 轻微过冲再回落 (真人常见)
+    ox, oy = tx + (tx - cx) * 0.06 + random.uniform(-2, 2), ty + (ty - cy) * 0.06 + random.uniform(-2, 2)
+    await page.mouse.move(ox, oy)
+    await asyncio.sleep(random.uniform(0.05, 0.18))
+    await page.mouse.move(tx, ty)
+    await asyncio.sleep(random.uniform(0.1, 0.35))  # 点击前的最后停顿
+
+
 async def try_click_turnstile(page):
-    """If a Turnstile checkbox is rendered inside the CF challenge, click it."""
+    """If a Turnstile checkbox is rendered inside the CF challenge, click it.
+
+    用带轨迹的人性化点击 (先移动后按下), 替代 locator.click() 的瞬移合成点击。
+    """
     try:
         for frame in page.frames:
             if "challenges.cloudflare.com" in (frame.url or ""):
                 box = frame.locator("input[type='checkbox'], .ctp-checkbox-label, #challenge-stage")
                 if await box.count() > 0:
-                    await box.first.click(timeout=3000)
-                    print("[cf] clicked turnstile checkbox", flush=True)
+                    bb = await box.first.bounding_box()
+                    if bb:
+                        await _human_move_to(page, bb)
+                        await page.mouse.down()
+                        await asyncio.sleep(random.uniform(0.04, 0.12))  # 按住时长
+                        await page.mouse.up()
+                    else:
+                        await box.first.click(timeout=3000)
+                    print("[cf] clicked turnstile checkbox (human-like)", flush=True)
                     return
     except Exception:
         pass
@@ -1218,13 +1271,16 @@ target 支持三种写法:
                     )
                     page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                     attach_debug_listeners(ctx, page, verbose=bool(args.debug))
+                    # pool 换端口重试: 关闭旧 ctx 的动作已在上面的 await ctx.close() 完成,
+                    # 这里不再走 finally (finally 只在最终退出时执行)
+                    saved = None
                     continue
                 raise
-            finally:
-                try:
-                    await ctx.close()
-                except Exception:
-                    pass
+            # pool 循环结束 (成功 break 或轮次用尽): 统一关闭浏览器
+            try:
+                await ctx.close()
+            except Exception:
+                pass
 
     if saved and os.path.exists(saved):
         print(f"[OK] 已保存: {saved} ({os.path.getsize(saved) / 1048576:.2f} MB)", flush=True)

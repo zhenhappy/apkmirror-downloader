@@ -31,3 +31,4 @@ t.txt
 
 # 隐私文件 (含内网 IP/代理配置)
 download-whatsapp.sh
+*.tar.gz
