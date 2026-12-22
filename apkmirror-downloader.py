@@ -482,7 +482,8 @@ class _HelpFmt(argparse.RawDescriptionHelpFormatter):
 
 
 def check_proxy(proxy_url, timeout=15):
-    """启动浏览器前验证代理可达性, 并打印出口 IP (便于排查 IP 信誉类问题)。"""
+    """启动浏览器前验证代理可达性, 并打印出口 IP (便于排查 IP 信誉类问题)。
+    返回 (是否可达, 出口 IP)。出口 IP 记入 FAILED_EXIT_HISTORY 用于失败后避开。"""
     proxy_handler = urllib.request.ProxyHandler({
         "http": proxy_url,
         "https": proxy_url,
@@ -496,11 +497,70 @@ def check_proxy(proxy_url, timeout=15):
             region = (data.get("region") or data.get("country") or "")
             print(f"[proxy] 出口 IP: {ip} {region}".rstrip(), flush=True)
             dbg(f"PROXY exit IP: {ip} {region} via {proxy_url}")
-            return True
+            record_exit_ip(ip)
+            return True, ip
         except Exception as e:
             last_err = e
     print(f"[proxy] 代理不可达: {proxy_url} ({type(last_err).__name__}), 请检查代理地址/端口/Allow LAN", flush=True)
-    return False
+    return False, None
+
+
+# ---- 失败出口历史: IP -> 节点映射 + 持久化 (跨进程/跨应用生效) ----
+# 用户 profile 挂载在 NAS 上, 随 profile 一起持久化
+FAILED_HISTORY_PATH = os.path.join(PROFILE, ".failed_exits.json")
+
+
+def load_failed_history():
+    """加载失败出口历史: {节点名: {"ip": ..., "ts": 时间戳}}。超过 6 小时的条目自动过期清除。"""
+    try:
+        with open(FAILED_HISTORY_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        alive = {k: v for k, v in data.items() if now - v.get("ts", 0) < 6 * 3600}
+        if len(alive) != len(data):
+            save_failed_history(alive)
+        return alive
+    except Exception:
+        return {}
+
+
+def save_failed_history(history):
+    try:
+        os.makedirs(os.path.dirname(FAILED_HISTORY_PATH), exist_ok=True)
+        with open(FAILED_HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        dbg(f"FAILED_HISTORY save failed: {e}")
+
+
+def record_exit_ip(ip, node=None):
+    """记录 出口IP->节点 的映射 (成功时 node=None 不记)。供失败后按 IP 反查要避开的节点。"""
+    if not ip or node is None:
+        return
+    history = load_failed_history()
+    for k, v in history.items():
+        if v.get("ip") == ip:
+            return  # 已有映射
+    # 无映射: 暂存为纯 IP 条目, 失败时把当前节点名补上
+    history[f"__ip_{ip}"] = {"ip": ip, "ts": time.time()}
+    save_failed_history(history)
+
+
+def mark_node_failed(node, ip=None):
+    """节点下载失败: 若该节点在失败历史中有 IP 记录, 标记此节点需要避开。"""
+    history = load_failed_history()
+    if ip:
+        for k in list(history.keys()):
+            if history[k].get("ip") == ip:
+                del history[k]
+    history[node] = {"ip": ip or "?", "ts": time.time()}
+    save_failed_history(history)
+    dbg(f"FAILED_HISTORY marked node={node} ip={ip}")
+
+
+def failed_nodes():
+    """返回需要避开的节点名集合。"""
+    return set(load_failed_history().keys())
 
 
 # ---- Clash 外部控制器: 刷新订阅 / 测速 / 切换最快节点 ----
@@ -595,8 +655,13 @@ def clash_pick_group(base, headers, want_group=None):
     return name, info, {o: proxies.get(o, {}) for o in real}
 
 
-def clash_retest_group(base, headers, group_name, test_url, timeout_ms=5000):
-    """URLTest 组专用: 触发整组重新测速, 组会自动切到最快节点 (不手动 PUT, 保持自动选择)。"""
+def clash_retest_group(base, headers, group_name, test_url, timeout_ms=5000, avoid_nodes=None):
+    """URLTest 组专用: 触发整组重新测速, 组会自动切到最快节点 (不手动 PUT, 保持自动选择)。
+
+    avoid_nodes: 需要避开的节点集合 (此前失败出口所在节点)。
+    URLTest 组无法自动"排除"节点, 变通方案: 整组重测后, 若最快节点在避开名单里,
+    就对"延迟次快且未避开"的节点手动 PUT 固定 (URLTest 组也接受 PUT, 会暂停自动切换)。
+    """
     q = urllib.parse.quote(group_name)
     url_q = urllib.parse.quote(test_url)
     req = urllib.request.Request(
@@ -605,8 +670,28 @@ def clash_retest_group(base, headers, group_name, test_url, timeout_ms=5000):
     with urllib.request.urlopen(req, timeout=timeout_ms / 1000 + 30) as r:
         delays = json.loads(r.read().decode())
     alive = {n: d for n, d in (delays or {}).items() if d}
-    print(f"[clash] 组级测速完成: 存活 {len(alive)}/{len(delays or {})}, 最快 {min(alive, key=alive.get)} ({min(alive.values())}ms)" if alive else "[clash] 组级测速: 全部节点超时", flush=True)
+    ranked = sorted(alive.items(), key=lambda kv: kv[1])
+    print(f"[clash] 组级测速完成: 存活 {len(alive)}/{len(delays or {})}" + (f", 前三: {ranked[:3]}" if ranked else ", 全部超时"), flush=True)
     dbg(f"CLASH group retest: alive={alive}")
+
+    if not alive:
+        return False, None
+
+    # 避开失败出口: 若 URLTest 自动选中的最快节点在避开名单, 手动固定到第一个未避开节点
+    avoid = avoid_nodes or set()
+    best, best_delay = ranked[0]
+    if best in avoid or (avoid and best not in avoid):
+        candidate = next((n for n, d in ranked if n not in avoid), None)
+        if candidate and candidate != best:
+            print(f"[clash] 最快节点 {best} 在避开名单内, 改固定到 {candidate} ({dict(ranked)[candidate]}ms)", flush=True)
+            body = json.dumps({"name": candidate}).encode()
+            req3 = urllib.request.Request(
+                f"{base}/proxies/{q}",
+                data=body, headers={**headers, "Content-Type": "application/json"}, method="PUT",
+            )
+            with urllib.request.urlopen(req3, timeout=15):
+                dbg(f"CLASH pinned (avoid): {best} -> {candidate}")
+            return True, candidate
 
     # 读回分组当前指向 (URLTest 已自动切到最快)
     req2 = urllib.request.Request(f"{base}/proxies/{q}", headers=headers)
@@ -662,7 +747,7 @@ def clash_switch_best(base, headers, group_name, candidates, current, test_url, 
         return False, current
 
 
-def try_clash_recover(test_url):
+def try_clash_recover(test_url, avoid_nodes=None):
     """失败后的 Clash 自愈: 刷新订阅 -> 重新测速 -> 让分组指向最快节点。由 CLASH_API 环境变量启用。
 
     环境变量:
@@ -674,8 +759,12 @@ def try_clash_recover(test_url):
       URLTest 组测速目标由调用方传入 (下载器场景传 APKMirror 页面, 保证
       选出的节点就是访问 APKMirror 最快的); Selector 组同理。
 
-    URLTest 组: 调组级测速接口, 组自动切到最快 (不手动 PUT, 保持自动选择)
-    Selector 组: 逐节点测延迟后手动 PUT 切到最快
+    avoid_nodes:
+      需要避开的节点名集合 (此前失败出口所在节点)。低延迟不等于 IP 信誉好,
+      CF 对某出口限流时, 重测选出的"最快"可能还是同一个被封 IP, 必须显式避开。
+
+    URLTest 组: 整组重测; 若最快节点在避开名单则手动 PUT 固定到次快未避开节点
+    Selector 组: 逐节点测延迟后手动 PUT 切到最快的未避开节点
     """
     base = clash_api_base()
     if not base:
@@ -690,9 +779,11 @@ def try_clash_recover(test_url):
     gtype = (info.get("type") or "").lower()
 
     if gtype in ("urltest", "url-test") or "urltest" in gtype:
-        switched, new_node = clash_retest_group(base, headers, group, test_url)
+        switched, new_node = clash_retest_group(base, headers, group, test_url, avoid_nodes=avoid_nodes)
     else:
-        switched, new_node = clash_switch_best(base, headers, group, list(candidates.keys()), current, test_url)
+        # Selector 组: 直接把避开名单里的节点从候选中剔除再测
+        usable = [n for n in candidates if n not in (avoid_nodes or set())]
+        switched, new_node = clash_switch_best(base, headers, group, usable or list(candidates.keys()), current, test_url)
     return switched or new_node != current
 
 
@@ -762,23 +853,26 @@ target 支持三种写法:
         except OSError:
             pass
 
-    # 启动顺序: 先 Clash 组级重测(换到活节点) -> 再代理预检
+    # 启动顺序: 先 Clash 组级重测(换到活节点, 并避开历史失败节点) -> 再代理预检
     # 预检失败不立即退出: 可能当前节点失效, 重测换个节点再试一次
     if args.proxy and os.environ.get("CLASH_API") and not args.no_proxy_check:
         loop = asyncio.get_event_loop()
+        failed = failed_nodes()
+        if failed:
+            print(f"[pre] 历史失败节点(自动避开): {', '.join(sorted(failed))}", flush=True)
         print("[pre] 启动前置: Clash 组级重测 ...", flush=True)
-        await loop.run_in_executor(None, try_clash_recover, "https://www.apkmirror.com")
+        await loop.run_in_executor(None, lambda: try_clash_recover("https://www.apkmirror.com", avoid_nodes=failed))
 
     if args.proxy and not args.no_proxy_check:
         loop = asyncio.get_event_loop()
         for try_n in (1, 2):
-            ok = await loop.run_in_executor(None, check_proxy, args.proxy)
+            ok, exit_ip = await loop.run_in_executor(None, check_proxy, args.proxy)
             if ok:
                 break
             if try_n == 1 and os.environ.get("CLASH_API"):
                 # 第一次失败: 可能当前节点刚好失效, 再重测一次换节点后重试预检
                 print("[pre] 预检失败, 再触发一次 Clash 重测换个节点 ...", flush=True)
-                await loop.run_in_executor(None, try_clash_recover, "https://www.apkmirror.com")
+                await loop.run_in_executor(None, lambda: try_clash_recover("https://www.apkmirror.com", avoid_nodes=failed_nodes()))
             else:
                 print("[FAIL] 代理预检失败, 终止 (可用 --no-proxy-check 跳过检测)", flush=True)
                 sys.exit(3)
@@ -865,20 +959,25 @@ target 支持三种写法:
                 dbg(f"VARIANT picked: {v['text'][:100]} -> {v['href'][:120]}")
                 url = v["href"]
 
-            # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头 Clash 重测 + 代理预检, 再重新加载页面)
+            # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头避开失败出口 + Clash 重测 + 代理预检)
             max_download_attempts = 3
             saved = None
+            current_exit_ip = None  # 本进程当前出口 IP (预检时记录)
             for attempt in range(1, max_download_attempts + 1):
-                # 每轮开头: Clash 组级重测(自动切最快) -> 代理可达性+出口 IP 检查
+                # 每轮开头: 避开失败出口 -> Clash 组级重测(自动切最快) -> 代理可达性+出口 IP 检查
                 if attempt > 1 or (args.proxy and os.environ.get("CLASH_API")):
                     if args.proxy:
                         loop = asyncio.get_event_loop()
+                        failed = failed_nodes()
+                        if failed:
+                            print(f"[pre] 第 {attempt} 轮前置: 避开历史失败节点 {', '.join(sorted(failed))}", flush=True)
                         if os.environ.get("CLASH_API"):
                             print(f"[pre] 第 {attempt} 轮前置: Clash 组级重测 ...", flush=True)
-                            await loop.run_in_executor(None, try_clash_recover, url)
+                            await loop.run_in_executor(
+                                None, lambda: try_clash_recover(url, avoid_nodes=failed))
                         else:
                             print(f"[pre] 第 {attempt} 轮前置: 代理预检 ...", flush=True)
-                        ok = await loop.run_in_executor(None, check_proxy, args.proxy)
+                        ok, current_exit_ip = await loop.run_in_executor(None, check_proxy, args.proxy)
                         if not ok:
                             print(f"[pre] 代理不可用, 本轮跳过 (可用 --no-proxy-check 跳过检测)", flush=True)
                             if attempt < max_download_attempts:
@@ -994,10 +1093,28 @@ target 支持三种写法:
                     saved = await save_download(dl, args.out, app_title)
                     break
 
-                # 本轮彻底失败: 未到上限则下一轮开头自动做 Clash 重测 + 代理预检
+                # 本轮彻底失败: 把当前出口 IP/节点标记为需避开, 下一轮自愈换节点
+                failed_group = os.environ.get("CLASH_GROUP") or ""
+                current_node = None
+                if os.environ.get("CLASH_API") and failed_group:
+                    try:
+                        _h = clash_headers()
+                        _base = clash_api_base()
+                        _req = urllib.request.Request(
+                            f"{_base}/proxies/{urllib.parse.quote(failed_group)}", headers=_h)
+                        with urllib.request.urlopen(_req, timeout=15) as _r:
+                            current_node = json.loads(_r.read().decode()).get("now")
+                    except Exception:
+                        pass
+                mark_node_failed(current_node or f"unknown-node({current_exit_ip or '?'})",
+                                 ip=current_exit_ip)
+                print(f"[mark] 已标记失败出口: 节点={current_node or '?'} IP={current_exit_ip or '?'} (6 小时后自动解禁)", flush=True)
+                dbg(f"FAILED EXIT marked: node={current_node} ip={current_exit_ip} reason={reason if 'reason' in dir() else 'CF/other'}")
+
+                # 未到上限则下一轮开头自动做 Clash 重测 + 代理预检
                 if attempt < max_download_attempts:
                     wait_s = 30 * attempt
-                    print(f"[retry] 第 {attempt} 轮失败, {wait_s}s 后进入下一轮 (将自动重测代理组) ...", flush=True)
+                    print(f"[retry] 第 {attempt} 轮失败, {wait_s}s 后进入下一轮 (将避开该出口并重测代理组) ...", flush=True)
                     dbg(f"ROUND {attempt} failed, retrying in {wait_s}s")
                     await asyncio.sleep(wait_s)
                 else:
