@@ -951,245 +951,280 @@ target 支持三种写法:
                 "Object.defineProperty(window.screen, 'availTop', {get: () => 0});"
             )
             print("[hidden] 窗口已移至屏幕外运行 (效果等同 xvfb)", flush=True)
-        saved = None
-        try:
-            url = normalize_target(args.target)
-            kind = classify_url(url)
-
-            # 应用 slug -> 解析版本列表 -> 选定发布页
-            if kind == "app":
-                print(f"[1] 解析应用页: {url}", flush=True)
-                entry, entries = await find_version_entry(page, url, args.version, args.beta)
-                if not entry:
-                    print("[FAIL] 未匹配到版本。列表中找到的版本(前 15 条):", flush=True)
-                    for e in entries[:15]:
-                        print("   -", e["text"], flush=True)
-                    sys.exit(2)
-                print(f"[1] 选择版本: {entry['text']}", flush=True)
-                dbg(f"VERSION picked: {entry['text']} -> {entry['href'][:120]}")
-                url = entry["href"]
-                kind = "release"
-
-            # 发布页 -> 选定变体(bundle/universal/指定架构) -> 最终下载页
-            if kind == "release":
-                print(f"[2] 解析发布页: {url}", flush=True)
-                await goto_retry(page, url)
-                if not await wait_cf_clear(page):
-                    raise RuntimeError("Cloudflare challenge never cleared")
-                raw = await eval_stable(page, JS_VARIANTS)
-                seen, variants = set(), []
-                for v in raw:
-                    if v["href"] not in seen:
-                        seen.add(v["href"])
-                        variants.append(v)
-                v = pick_variant(variants, args.arch)
-                print(f"[2] 选择变体: {v['text'][:90]}", flush=True)
-                dbg(f"VARIANT picked: {v['text'][:100]} -> {v['href'][:120]}")
-                url = v["href"]
-
-            # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头轮换代理端口 / 避开失败出口 + Clash 重测 + 代理预检)
-            max_download_attempts = 3
-            saved = None
-            current_exit_ip = None  # 本进程当前出口 IP (预检时记录)
-            for attempt in range(1, max_download_attempts + 1):
-                # 每轮开头: 避开失败出口 -> Clash 组级重测(自动切最快) -> 代理可达性+出口 IP 检查
-                if attempt > 1 or (args.proxy and os.environ.get("CLASH_API")):
-                    if pool:
-                        # proxy-pool 模式: 上轮失败的端口进黑名单, 换下一个未失败端口
-                        # (换端口需要重启浏览器才能生效: 跳出本轮, 由外层重建 ctx)
-                        if attempt > 1:
-                            old_port = int(args.proxy.rsplit(":", 1)[-1])
-                            pool.mark_failed(old_port)
-                            nxt = pool.next_port()
-                            if nxt is None:
-                                print("[pool] 所有端口都失败了, 放弃", flush=True)
-                                break
-                            pool.last_port = nxt
-                            args.proxy = f"{pool.base}:{nxt}"
-                            print(f"[pool] 第 {attempt} 轮: 换端口 :{old_port} -> :{nxt} ({pool.node_name(nxt)})", flush=True)
-                            # 端口变化需要重启浏览器, 重建 ctx
-                            await ctx.close()
-                            ctx = await p.chromium.launch_persistent_context(
-                                user_data_dir=PROFILE,
-                                channel="chrome",
-                                headless=args.headless,
-                                no_viewport=True,
-                                accept_downloads=True,
-                                args=launch_args,
-                                proxy={"server": args.proxy},
-                            )
-                            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                            if args.port_map:
-                                pass
-                    elif args.proxy:
-                        loop = asyncio.get_event_loop()
-                        failed = failed_nodes()
-                        if failed:
-                            print(f"[pre] 第 {attempt} 轮前置: 避开历史失败节点 {', '.join(sorted(failed))}", flush=True)
-                        if os.environ.get("CLASH_API"):
-                            print(f"[pre] 第 {attempt} 轮前置: Clash 组级重测 ...", flush=True)
-                            await loop.run_in_executor(
-                                None, lambda: try_clash_recover(url, avoid_nodes=failed))
-                        else:
-                            print(f"[pre] 第 {attempt} 轮前置: 代理预检 ...", flush=True)
-                        ok, current_exit_ip = await loop.run_in_executor(None, check_proxy, args.proxy)
-                        if not ok:
-                            print(f"[pre] 代理不可用, 本轮跳过 (可用 --no-proxy-check 跳过检测)", flush=True)
-                            if attempt < max_download_attempts:
-                                await asyncio.sleep(30)
-                                continue
-                            break
-                print(f"[3] 进入最终下载页 (第 {attempt}/{max_download_attempts} 次尝试): {url}", flush=True)
-                await human_pause()
-                await goto_retry(page, url)
-                if not await wait_cf_clear(page):
-                    raise RuntimeError("Cloudflare challenge never cleared")
-
-                # 从页头 h1.app-title 取应用名+版本 (如 "WhatsApp 2.26.48.77"), 用于重命名下载文件
-                app_title = None
-                try:
-                    app_title = await eval_stable(page, r"""() => {
-                        const h = document.querySelector('h1.app-title');
-                        return h ? (h.getAttribute('title') || h.textContent || '').trim() : null;
-                    }""")
-                    app_title = (app_title or "").strip() or None
-                    dbg(f"APP TITLE: {app_title}")
-                except Exception:
-                    pass
-
-                if args.dry_run:
-                    print(f"[dry-run] 解析完成, 最终下载页: {url}", flush=True)
-                    return
-
-                btn = page.get_by_role("link", name=re.compile(r"download\s+apk", re.I)).first
-                await btn.wait_for(state="visible", timeout=60000)
-                # 清掉可能遮挡点击的广告浮层
-                try:
-                    n = await eval_stable(page, JS_KILL_ADS)
-                    if n:
-                        print(f"[ads] 清除广告浮层 {n} 个", flush=True)
-                except Exception:
-                    pass
-                print("[3] 点击下载按钮 ...", flush=True)
-                dbg("CLICK attempt")
-
-                # 广告可能以新标签页形式弹出, 及时关掉避免抢焦点
-                ctx.on("page", lambda pg: asyncio.ensure_future(_auto_close_ad_page(ctx, pg)))
-
-                async def click_and_wait():
-                    async with page.expect_download(timeout=300000) as dl_info:
-                        await btn.click()
-                    return await dl_info.value
-
-                async def api_direct_download():
-                    """绕过页面点击, 用浏览器上下文(共享 CF cookie)直接拉按钮链接。"""
-                    href = await btn.get_attribute("href")
-                    if not href:
-                        return None
-                    api_url = href if href.startswith("http") else f"{BASE}{href}"
-                    resp = await ctx.request.get(api_url, max_redirects=10)
-                    if not resp.ok:
-                        dbg(f"API status={resp.status} url={api_url[:120]}")
-                        print(f"[api] HTTP {resp.status}", flush=True)
-                        return None
-                    body = await resp.body()
-                    if len(body) <= 1_000_000:  # 小于 1MB 说明不是安装包
-                        print(f"[api] 响应仅 {len(body)} 字节, 非安装包", flush=True)
-                        dbg(f"API body too small: {len(body)} bytes, content-type={resp.headers.get('content-type', '?')}")
-                        return None
-                    cd = resp.headers.get("content-disposition", "")
-                    m = re.search(r'filename="?([^";]+)"?', cd)
-                    name = m.group(1) if m else (os.path.basename(api_url.split("?")[0]) or "download.apkm")
-
-                    class _FakeDl:
-                        suggested_filename = name
-
-                        async def save_as(self, p):
-                            with open(p, "wb") as f:
-                                f.write(body)
-
-                    print(f"[api] 直连下载成功 ({len(body) / 1048576:.1f} MB)", flush=True)
-                    return _FakeDl()
-
-                # 503 监听: 点击触发的 download/?key= 接口被限流时返回 503,
-                # 前端静默放弃 => 下载事件永远不来 => 不要干等 5 分钟, 快速失败走 API 兜底
-                got_503 = {"v": False}
-
-                def _on_503(resp):
-                    if resp.status == 503 and "/download/" in resp.url:
-                        got_503["v"] = True
-                        dbg(f"503 DETECTED: {resp.url[:140]}")
-
-                page.on("response", _on_503)
-
-                dl = None
-                try:
-                    dl = await click_and_wait()
-                except Exception as e:
-                    reason = "服务器限流(503)" if got_503["v"] else type(e).__name__
-                    print(f"[!] 第 {attempt} 次点击未触发下载 ({reason}), 尝试 API 直连 ...", flush=True)
-                    dbg(f"CLICK FAILED attempt={attempt} reason={reason} 503={got_503['v']}")
-                    dbg(f"PAGE URL after failed click: {page.url[:140]}")
-                    # 503 = 按 key 限流, 立刻重拉大概率还是 503, 等一会让限流窗口过去
-                    if got_503["v"]:
-                        await asyncio.sleep(20)
-                    try:
-                        dl = await asyncio.wait_for(api_direct_download(), timeout=180000)
-                    except Exception as api_err:
-                        print(f"[api] 直连下载失败: {type(api_err).__name__}", flush=True)
-                        dbg(f"API FAILED: {type(api_err).__name__}: {str(api_err)[:150]}")
-                finally:
-                    try:
-                        page.remove_listener("response", _on_503)
-                    except Exception:
-                        pass
-
-                if dl is not None:
-                    saved = await save_download(dl, args.out, app_title)
+        # pool 模式: 整个流程 (含 [1]/[2] 阶段的 CF) 失败时换端口重试, 最多 POOL_ATTEMPTS 轮
+        pool_attempts = int(os.environ.get("POOL_ATTEMPTS", "3"))
+        for pool_attempt in range(1, pool_attempts + 1):
+            if pool and pool_attempt > 1:
+                nxt = pool.next_port()
+                if nxt is None:
+                    print(f"[pool] 所有端口都已失败, 放弃 ({pool_attempts} 轮)", flush=True)
                     break
-
-                # 本轮彻底失败: 把当前出口 IP/节点标记为需避开, 下一轮自愈换节点
-                if pool:
-                    old_port = int(args.proxy.rsplit(":", 1)[-1])
-                    pool.mark_failed(old_port)
-                    print(f"[mark] 已标记失败端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
-                failed_group = os.environ.get("CLASH_GROUP") or ""
-                current_node = None
-                if not pool and os.environ.get("CLASH_API") and failed_group:
-                    try:
-                        _h = clash_headers()
-                        _base = clash_api_base()
-                        _req = urllib.request.Request(
-                            f"{_base}/proxies/{urllib.parse.quote(failed_group)}", headers=_h)
-                        with urllib.request.urlopen(_req, timeout=15) as _r:
-                            current_node = json.loads(_r.read().decode()).get("now")
-                    except Exception:
-                        pass
-                    mark_node_failed(current_node or f"unknown-node({current_exit_ip or '?'})",
-                                     ip=current_exit_ip)
-                    print(f"[mark] 已标记失败出口: 节点={current_node or '?'} IP={current_exit_ip or '?'} (6 小时后自动解禁)", flush=True)
-                    dbg(f"FAILED EXIT marked: node={current_node} ip={current_exit_ip} reason={reason if 'reason' in dir() else 'CF/other'}")
-
-                # 未到上限则下一轮开头自动做 Clash 重测 + 代理预检
-                if attempt < max_download_attempts:
-                    wait_s = 30 * attempt
-                    print(f"[retry] 第 {attempt} 轮失败, {wait_s}s 后进入下一轮 (将避开该出口并重测代理组) ...", flush=True)
-                    dbg(f"ROUND {attempt} failed, retrying in {wait_s}s")
-                    await asyncio.sleep(wait_s)
-                else:
-                    try:
-                        shot_dir = LOG_FALLBACK or "/tmp/apkmirror-downloader"
-                        await page.screenshot(path=os.path.join(shot_dir, "debug_fail.png"))
-                        print(f"[debug] 失败截图: {shot_dir}/debug_fail.png", flush=True)
-                    except Exception:
-                        pass
-                    print(f"[FAIL] {max_download_attempts} 轮尝试均失败", flush=True)
-                    dbg(f"ALL {max_download_attempts} rounds failed, giving up")
-        finally:
+                pool.last_port = nxt
+                args.proxy = f"{pool.base}:{nxt}"
+                print(f"[pool] 第 {pool_attempt}/{pool_attempts} 轮: 换代理 -> :{nxt} ({pool.node_name(nxt)})", flush=True)
+            saved = None
             try:
-                await ctx.close()
-            except Exception:
-                pass
+                url = normalize_target(args.target)
+                kind = classify_url(url)
+
+                # 应用 slug -> 解析版本列表 -> 选定发布页
+                if kind == "app":
+                    print(f"[1] 解析应用页: {url}", flush=True)
+                    entry, entries = await find_version_entry(page, url, args.version, args.beta)
+                    if not entry:
+                        print("[FAIL] 未匹配到版本。列表中找到的版本(前 15 条):", flush=True)
+                        for e in entries[:15]:
+                            print("   -", e["text"], flush=True)
+                        sys.exit(2)
+                    print(f"[1] 选择版本: {entry['text']}", flush=True)
+                    dbg(f"VERSION picked: {entry['text']} -> {entry['href'][:120]}")
+                    url = entry["href"]
+                    kind = "release"
+
+                # 发布页 -> 选定变体(bundle/universal/指定架构) -> 最终下载页
+                if kind == "release":
+                    print(f"[2] 解析发布页: {url}", flush=True)
+                    await goto_retry(page, url)
+                    if not await wait_cf_clear(page):
+                        raise RuntimeError("Cloudflare challenge never cleared")
+                    raw = await eval_stable(page, JS_VARIANTS)
+                    seen, variants = set(), []
+                    for v in raw:
+                        if v["href"] not in seen:
+                            seen.add(v["href"])
+                            variants.append(v)
+                    v = pick_variant(variants, args.arch)
+                    print(f"[2] 选择变体: {v['text'][:90]}", flush=True)
+                    dbg(f"VARIANT picked: {v['text'][:100]} -> {v['href'][:120]}")
+                    url = v["href"]
+
+                # 最终下载页 -> 点击下载 (带整轮重试: 每轮开头轮换代理端口 / 避开失败出口 + Clash 重测 + 代理预检)
+                max_download_attempts = 3
+                saved = None
+                current_exit_ip = None  # 本进程当前出口 IP (预检时记录)
+                for attempt in range(1, max_download_attempts + 1):
+                    # 每轮开头: 避开失败出口 -> Clash 组级重测(自动切最快) -> 代理可达性+出口 IP 检查
+                    if attempt > 1 or (args.proxy and os.environ.get("CLASH_API")):
+                        if pool:
+                            # proxy-pool 模式: 上轮失败的端口进黑名单, 换下一个未失败端口
+                            # (换端口需要重启浏览器才能生效: 跳出本轮, 由外层重建 ctx)
+                            if attempt > 1:
+                                old_port = int(args.proxy.rsplit(":", 1)[-1])
+                                pool.mark_failed(old_port)
+                                nxt = pool.next_port()
+                                if nxt is None:
+                                    print("[pool] 所有端口都失败了, 放弃", flush=True)
+                                    break
+                                pool.last_port = nxt
+                                args.proxy = f"{pool.base}:{nxt}"
+                                print(f"[pool] 第 {attempt} 轮: 换端口 :{old_port} -> :{nxt} ({pool.node_name(nxt)})", flush=True)
+                                # 端口变化需要重启浏览器, 重建 ctx
+                                await ctx.close()
+                                ctx = await p.chromium.launch_persistent_context(
+                                    user_data_dir=PROFILE,
+                                    channel="chrome",
+                                    headless=args.headless,
+                                    no_viewport=True,
+                                    accept_downloads=True,
+                                    args=launch_args,
+                                    proxy={"server": args.proxy},
+                                )
+                                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                                if args.port_map:
+                                    pass
+                        elif args.proxy:
+                            loop = asyncio.get_event_loop()
+                            failed = failed_nodes()
+                            if failed:
+                                print(f"[pre] 第 {attempt} 轮前置: 避开历史失败节点 {', '.join(sorted(failed))}", flush=True)
+                            if os.environ.get("CLASH_API"):
+                                print(f"[pre] 第 {attempt} 轮前置: Clash 组级重测 ...", flush=True)
+                                await loop.run_in_executor(
+                                    None, lambda: try_clash_recover(url, avoid_nodes=failed))
+                            else:
+                                print(f"[pre] 第 {attempt} 轮前置: 代理预检 ...", flush=True)
+                            ok, current_exit_ip = await loop.run_in_executor(None, check_proxy, args.proxy)
+                            if not ok:
+                                print(f"[pre] 代理不可用, 本轮跳过 (可用 --no-proxy-check 跳过检测)", flush=True)
+                                if attempt < max_download_attempts:
+                                    await asyncio.sleep(30)
+                                    continue
+                                break
+                    print(f"[3] 进入最终下载页 (第 {attempt}/{max_download_attempts} 次尝试): {url}", flush=True)
+                    await human_pause()
+                    await goto_retry(page, url)
+                    if not await wait_cf_clear(page):
+                        raise RuntimeError("Cloudflare challenge never cleared")
+
+                    # 从页头 h1.app-title 取应用名+版本 (如 "WhatsApp 2.26.48.77"), 用于重命名下载文件
+                    app_title = None
+                    try:
+                        app_title = await eval_stable(page, r"""() => {
+                            const h = document.querySelector('h1.app-title');
+                            return h ? (h.getAttribute('title') || h.textContent || '').trim() : null;
+                        }""")
+                        app_title = (app_title or "").strip() or None
+                        dbg(f"APP TITLE: {app_title}")
+                    except Exception:
+                        pass
+
+                    if args.dry_run:
+                        print(f"[dry-run] 解析完成, 最终下载页: {url}", flush=True)
+                        return
+
+                    btn = page.get_by_role("link", name=re.compile(r"download\s+apk", re.I)).first
+                    await btn.wait_for(state="visible", timeout=60000)
+                    # 清掉可能遮挡点击的广告浮层
+                    try:
+                        n = await eval_stable(page, JS_KILL_ADS)
+                        if n:
+                            print(f"[ads] 清除广告浮层 {n} 个", flush=True)
+                    except Exception:
+                        pass
+                    print("[3] 点击下载按钮 ...", flush=True)
+                    dbg("CLICK attempt")
+
+                    # 广告可能以新标签页形式弹出, 及时关掉避免抢焦点
+                    ctx.on("page", lambda pg: asyncio.ensure_future(_auto_close_ad_page(ctx, pg)))
+
+                    async def click_and_wait():
+                        async with page.expect_download(timeout=300000) as dl_info:
+                            await btn.click()
+                        return await dl_info.value
+
+                    async def api_direct_download():
+                        """绕过页面点击, 用浏览器上下文(共享 CF cookie)直接拉按钮链接。"""
+                        href = await btn.get_attribute("href")
+                        if not href:
+                            return None
+                        api_url = href if href.startswith("http") else f"{BASE}{href}"
+                        resp = await ctx.request.get(api_url, max_redirects=10)
+                        if not resp.ok:
+                            dbg(f"API status={resp.status} url={api_url[:120]}")
+                            print(f"[api] HTTP {resp.status}", flush=True)
+                            return None
+                        body = await resp.body()
+                        if len(body) <= 1_000_000:  # 小于 1MB 说明不是安装包
+                            print(f"[api] 响应仅 {len(body)} 字节, 非安装包", flush=True)
+                            dbg(f"API body too small: {len(body)} bytes, content-type={resp.headers.get('content-type', '?')}")
+                            return None
+                        cd = resp.headers.get("content-disposition", "")
+                        m = re.search(r'filename="?([^";]+)"?', cd)
+                        name = m.group(1) if m else (os.path.basename(api_url.split("?")[0]) or "download.apkm")
+
+                        class _FakeDl:
+                            suggested_filename = name
+
+                            async def save_as(self, p):
+                                with open(p, "wb") as f:
+                                    f.write(body)
+
+                        print(f"[api] 直连下载成功 ({len(body) / 1048576:.1f} MB)", flush=True)
+                        return _FakeDl()
+
+                    # 503 监听: 点击触发的 download/?key= 接口被限流时返回 503,
+                    # 前端静默放弃 => 下载事件永远不来 => 不要干等 5 分钟, 快速失败走 API 兜底
+                    got_503 = {"v": False}
+
+                    def _on_503(resp):
+                        if resp.status == 503 and "/download/" in resp.url:
+                            got_503["v"] = True
+                            dbg(f"503 DETECTED: {resp.url[:140]}")
+
+                    page.on("response", _on_503)
+
+                    dl = None
+                    try:
+                        dl = await click_and_wait()
+                    except Exception as e:
+                        reason = "服务器限流(503)" if got_503["v"] else type(e).__name__
+                        print(f"[!] 第 {attempt} 次点击未触发下载 ({reason}), 尝试 API 直连 ...", flush=True)
+                        dbg(f"CLICK FAILED attempt={attempt} reason={reason} 503={got_503['v']}")
+                        dbg(f"PAGE URL after failed click: {page.url[:140]}")
+                        # 503 = 按 key 限流, 立刻重拉大概率还是 503, 等一会让限流窗口过去
+                        if got_503["v"]:
+                            await asyncio.sleep(20)
+                        try:
+                            dl = await asyncio.wait_for(api_direct_download(), timeout=180000)
+                        except Exception as api_err:
+                            print(f"[api] 直连下载失败: {type(api_err).__name__}", flush=True)
+                            dbg(f"API FAILED: {type(api_err).__name__}: {str(api_err)[:150]}")
+                    finally:
+                        try:
+                            page.remove_listener("response", _on_503)
+                        except Exception:
+                            pass
+
+                    if dl is not None:
+                        saved = await save_download(dl, args.out, app_title)
+                        break
+
+                    # 本轮彻底失败: 把当前出口 IP/节点标记为需避开, 下一轮自愈换节点
+                    if pool:
+                        old_port = int(args.proxy.rsplit(":", 1)[-1])
+                        pool.mark_failed(old_port)
+                        print(f"[mark] 已标记失败端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
+                    failed_group = os.environ.get("CLASH_GROUP") or ""
+                    current_node = None
+                    if not pool and os.environ.get("CLASH_API") and failed_group:
+                        try:
+                            _h = clash_headers()
+                            _base = clash_api_base()
+                            _req = urllib.request.Request(
+                                f"{_base}/proxies/{urllib.parse.quote(failed_group)}", headers=_h)
+                            with urllib.request.urlopen(_req, timeout=15) as _r:
+                                current_node = json.loads(_r.read().decode()).get("now")
+                        except Exception:
+                            pass
+                        mark_node_failed(current_node or f"unknown-node({current_exit_ip or '?'})",
+                                         ip=current_exit_ip)
+                        print(f"[mark] 已标记失败出口: 节点={current_node or '?'} IP={current_exit_ip or '?'} (6 小时后自动解禁)", flush=True)
+                        dbg(f"FAILED EXIT marked: node={current_node} ip={current_exit_ip} reason={reason if 'reason' in dir() else 'CF/other'}")
+
+                    # 未到上限则下一轮开头自动做 Clash 重测 + 代理预检
+                    if attempt < max_download_attempts:
+                        wait_s = 30 * attempt
+                        print(f"[retry] 第 {attempt} 轮失败, {wait_s}s 后进入下一轮 (将避开该出口并重测代理组) ...", flush=True)
+                        dbg(f"ROUND {attempt} failed, retrying in {wait_s}s")
+                        await asyncio.sleep(wait_s)
+                    else:
+                        try:
+                            shot_dir = LOG_FALLBACK or "/tmp/apkmirror-downloader"
+                            await page.screenshot(path=os.path.join(shot_dir, "debug_fail.png"))
+                            print(f"[debug] 失败截图: {shot_dir}/debug_fail.png", flush=True)
+                        except Exception:
+                            pass
+                        print(f"[FAIL] {max_download_attempts} 轮尝试均失败", flush=True)
+                        dbg(f"ALL {max_download_attempts} rounds failed, giving up")
+            except RuntimeError as e:
+                if "Cloudflare challenge never cleared" in str(e) or "all download rounds" in str(e):
+                    # CF 卡死 / 该出口全败: 标记端口失败, 换端口重试
+                    old_port = int(args.proxy.rsplit(":", 1)[-1]) if pool else None
+                    if pool and old_port:
+                        pool.mark_failed(old_port)
+                        print(f"[mark] CF 持续卡死/全败, 已标记端口 :{old_port} ({pool.node_name(old_port)}) 进黑名单", flush=True)
+                    if not pool or pool_attempt >= pool_attempts:
+                        raise
+                    # 换端口重建浏览器 (下一轮 pool_attempt)
+                    await ctx.close()
+                    ctx = await p.chromium.launch_persistent_context(
+                        user_data_dir=PROFILE,
+                        channel="chrome",
+                        headless=args.headless,
+                        no_viewport=True,
+                        accept_downloads=True,
+                        args=launch_args,
+                        proxy={"server": args.proxy} if args.proxy else None,
+                    )
+                    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                    attach_debug_listeners(ctx, page, verbose=bool(args.debug))
+                    continue
+                raise
+            finally:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
 
     if saved and os.path.exists(saved):
         print(f"[OK] 已保存: {saved} ({os.path.getsize(saved) / 1048576:.2f} MB)", flush=True)
