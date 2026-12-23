@@ -462,8 +462,23 @@ async def find_version_entry(page, url, want=None, beta=False, max_pages=10, emp
             batch = await eval_stable(page, JS_VERSIONS)
             if batch or collected:
                 break
+            # 列表为空: 抓页面特征区分"改版导致解析失效"和"应用层软限制空壳"
+            diag = await eval_stable(page, r"""
+() => {
+  const rows = document.querySelectorAll('div.appRow').length;
+  const anyRelease = document.querySelectorAll("a[href*='-release']").length;
+  const allLinks = document.links.length;
+  const title = (document.title || '').slice(0, 80);
+  const bodyLen = (document.body ? document.body.innerText : '').length;
+  const bodyHead = (document.body ? document.body.innerText : '').slice(0, 200).replace(/\s+/g, ' ');
+  return {rows, anyRelease, allLinks, title, bodyLen, bodyHead};
+}""")
             wait_s = 15 * (attempt + 1)
             print(f"[warn] 版本列表为空(疑似软限制), 等待 {wait_s}s 后整页重试 {attempt + 2}/{empty_retries}", flush=True)
+            print(f"[diag] appRow={diag.get('rows')} release链接={diag.get('anyRelease')} "
+                  f"全部链接={diag.get('allLinks')} 正文={diag.get('bodyLen')}字 "
+                  f"title={diag.get('title')!r}", flush=True)
+            dbg(f"EMPTY VERSIONS diag: {diag}")
             await asyncio.sleep(wait_s)
         for e in batch:
             collected.setdefault(e["href"], e)
