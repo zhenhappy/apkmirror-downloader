@@ -477,18 +477,13 @@ async def find_version_entry(page, url, want=None, beta=False, max_pages=10, emp
             is_cf_page = ("just a moment" in t or "请稍候" in t
                           or "attention required" in t or diag.get("bodyLen", 0) == 0)
             if is_cf_page:
-                # 页面还在 CF 挑战 (放行判定与实际渲染存在时序窗口) → 继续等 CF, 不算空列表
-                wait_s = 20
-                print(f"[warn] 版本提取时页面仍在 CF 挑战 (title={diag.get('title')!r}), "
-                      f"等待 {wait_s}s 后继续等待放行 ...", flush=True)
+                # title 显示仍在 CF —— 说明该出口被 CF 判定为"持续挑战"级别:
+                # 放行后页面 reload 又立即发起新挑战, 无限循环, 等待无解。
+                # 正确处理: 标记端口失败换端口 (RuntimeError 会被外层 pool except 接管)
+                print(f"[warn] 版本提取时页面仍在 CF 挑战 (title={diag.get('title')!r}, "
+                      f"bodyLen={diag.get('bodyLen')}), 该出口被持续挑战, 应换端口", flush=True)
                 dbg(f"EMPTY VERSIONS but still on CF page: {diag}")
-                if not await wait_cf_clear(page, max_secs=180):
-                    raise RuntimeError("Cloudflare challenge never cleared")
-                # CF 真放行后再提取一次
-                batch = await eval_stable(page, JS_VERSIONS)
-                if batch or collected:
-                    break
-                continue  # 还是不行就按空列表重试流程走
+                raise RuntimeError("Cloudflare challenge never cleared")
             wait_s = 15 * (attempt + 1)
             print(f"[warn] 版本列表为空(应用层软限制?), 等待 {wait_s}s 后整页重试 {attempt + 2}/{empty_retries}", flush=True)
             print(f"[diag] appRow={diag.get('rows')} release链接={diag.get('anyRelease')} "
